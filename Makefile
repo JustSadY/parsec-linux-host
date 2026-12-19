@@ -7,6 +7,7 @@ test: runtime
 	$(MAKE) -C runtime test
 	$(CC) -std=c11 -O2 -Wall -Wextra tests/native.c -o .cache/native-tests
 	.cache/native-tests
+	bash unified/test-settings.sh
 native:
 	python3 tools/fetch-module.py
 	python3 tools/build-native.py --module .cache/vendor/parsecd-150-105c.so --output .cache/native
@@ -18,3 +19,7 @@ srcinfo: source
 	makepkg --printsrcinfo > .SRCINFO
 clean:
 	$(MAKE) -C runtime clean
+
+.PHONY: unified
+unified:
+	bash unified/build.sh

@@ -1,0 +1,765 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 54d6dd2..71f2957 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -92,5 +92,10 @@ include(${CMAKE_MODULE_PATH}/compile_definitions/common.cmake)
+ # target definitions
+ include(${CMAKE_MODULE_PATH}/targets/common.cmake)
+ 
++option(SUNSHINE_LOWLAT "Share Sunshine capture and encoding with a local Parsec host" OFF)
++if(SUNSHINE_LOWLAT)
++    target_compile_definitions(sunshine PRIVATE SUNSHINE_LOWLAT)
++endif()
++
+ # packaging
+ include(${CMAKE_MODULE_PATH}/packaging/common.cmake)
+diff --git a/src/config.cpp b/src/config.cpp
+index 0094d68..dbb3df1 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -1653,14 +1653,19 @@ namespace config {
+     return true;
+   }
+ 
+-  /**
+-   * @brief Apply parsed configuration entries to the global runtime configuration.
+-   *
+-   * @param vars Parsed configuration entries; consumed keys are erased.
+-   */
+-  void apply_config(config_map_t &&vars) {
+-    log_config_settings(vars, true);
++  void shared_nv_defaults() {
++#if !defined(__ANDROID__) && !defined(__APPLE__)
++    video.nv_legacy.preset = nv::ffmpeg_preset_from_quality(video.nv.quality_preset);
++    video.nv_legacy.multipass = video.nv.two_pass == nvenc::nvenc_two_pass::quarter_resolution ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION :
++                                video.nv.two_pass == nvenc::nvenc_two_pass::full_resolution    ? NV_ENC_TWO_PASS_FULL_RESOLUTION :
++                                                                                                 NV_ENC_MULTI_PASS_DISABLED;
++    video.nv_legacy.h264_coder = video.nv.h264_cavlc ? NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC : NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
++    video.nv_legacy.spatial_aq = video.nv.adaptive_quantization;
++    video.nv_legacy.vbv_percentage_increase = video.nv.vbv_percentage_increase;
++#endif
++  }
+ 
++  void apply_video_settings(config_map_t &vars) {
+     int_f(vars, "qp", video.qp);
+     int_between_f(vars, "hevc_mode", video.hevc_mode, {0, 3});
+     int_between_f(vars, "av1_mode", video.av1_mode, {0, 3});
+@@ -1690,15 +1695,7 @@ namespace config {
+     bool_f(vars, "nvenc_opengl_vulkan_on_dxgi", video.nv_opengl_vulkan_on_dxgi);
+     bool_f(vars, "nvenc_latency_over_power", video.nv_sunshine_high_power_mode);
+ 
+-#if !defined(__ANDROID__) && !defined(__APPLE__)
+-    video.nv_legacy.preset = nv::ffmpeg_preset_from_quality(video.nv.quality_preset);
+-    video.nv_legacy.multipass = video.nv.two_pass == nvenc::nvenc_two_pass::quarter_resolution ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION :
+-                                video.nv.two_pass == nvenc::nvenc_two_pass::full_resolution    ? NV_ENC_TWO_PASS_FULL_RESOLUTION :
+-                                                                                                 NV_ENC_MULTI_PASS_DISABLED;
+-    video.nv_legacy.h264_coder = video.nv.h264_cavlc ? NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC : NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
+-    video.nv_legacy.spatial_aq = video.nv.adaptive_quantization;
+-    video.nv_legacy.vbv_percentage_increase = video.nv.vbv_percentage_increase;
+-#endif
++    shared_nv_defaults();
+ 
+     int_f(vars, "qsv_preset", video.qsv.qsv_preset, qsv::preset_from_view);
+     int_f(vars, "qsv_coder", video.qsv.qsv_cavlc, qsv::coder_from_view);
+@@ -1775,6 +1772,19 @@ namespace config {
+     string_f(vars, "adapter_name", video.adapter_name);
+     string_f(vars, "output_name", video.output_name);
+ 
++    int_f(vars, "max_bitrate", video.max_bitrate);
++    double_between_f(vars, "minimum_fps_target", video.minimum_fps_target, {0.0, 1000.0});
++  }
++
++  /**
++   * @brief Apply parsed configuration entries to the global runtime configuration.
++   *
++   * @param vars Parsed configuration entries; consumed keys are erased.
++   */
++  void apply_config(config_map_t &&vars) {
++    log_config_settings(vars, true);
++
++    apply_video_settings(vars);
+     generic_f(vars, "dd_configuration_option", video.dd.configuration_option, dd::config_option_from_view);
+     generic_f(vars, "dd_resolution_option", video.dd.resolution_option, dd::resolution_option_from_view);
+     string_f(vars, "dd_manual_resolution", video.dd.manual_resolution);
+@@ -1796,8 +1806,7 @@ namespace config {
+       video.dd.wa.hdr_toggle_delay = std::chrono::milliseconds {value};
+     }
+ 
+-    int_f(vars, "max_bitrate", video.max_bitrate);
+-    double_between_f(vars, "minimum_fps_target", video.minimum_fps_target, {0.0, 1000.0});
++
+ 
+     path_f(vars, "pkey", nvhttp.pkey);
+     path_f(vars, "cert", nvhttp.cert);
+diff --git a/src/engine_options.h b/src/engine_options.h
+new file mode 100644
+index 0000000..0f45346
+--- /dev/null
++++ b/src/engine_options.h
+@@ -0,0 +1,106 @@
++#pragma once
++
++#include "config.h"
++#include <charconv>
++#include <fstream>
++#include <nlohmann/json.hpp>
++#include <poll.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++namespace config {
++  void apply_video_settings(config_map_t &vars);
++}
++
++namespace engine_options {
++  // Both ends validate this list. The KMS worker never reads sunshine.conf,
++  // accepts application commands or imports the desktop's environment.
++  inline bool permitted(std::string_view key, std::string_view value) {
++    if (value.empty() || value.size() > 64) return false;
++    auto one_of = [&](std::initializer_list<std::string_view> choices) {
++      return std::ranges::find(choices, value) != choices.end();
++    };
++    auto number = [](std::string_view v, int lo, int hi) {
++      int n = 0;
++      auto [end, error] = std::from_chars(v.data(), v.data()+v.size(), n);
++      return error == std::errc() && end == v.data()+v.size() && n >= lo && n <= hi;
++    };
++    if (key == "nvenc_preset") return number(value,1,7);
++    if (key == "nvenc_vbv_increase") return number(value,0,400);
++    if (key == "nvenc_twopass") return one_of({"disabled","quarter_res","full_res"});
++    if (key == "nvenc_spatial_aq" || key == "nvenc_h264_cavlc" || key == "vaapi_blbrc" ||
++        key == "vaapi_strict_rc_buffer" || key == "kms_vblank_capture")
++      return one_of({"disabled","enabled","true","false","0","1"});
++    if (key == "encoder") return one_of({"nvenc","vaapi","vulkan","software"});
++    if (key == "max_bitrate") return number(value,0,1000000);
++    if (key == "min_threads") return number(value,1,64);
++    if (key == "qp") return number(value,0,51);
++    if (key == "minimum_fps_target") {
++      double n = 0;
++      auto [end, error] = std::from_chars(value.data(), value.data()+value.size(), n);
++      return error == std::errc() && end == value.data()+value.size() && n >= 0 && n <= 1000;
++    }
++    if (key == "max_stream_resolution") {
++      auto split = value.find('x');
++      return split != value.npos && number(value.substr(0,split),2,16384) && number(value.substr(split+1),2,16384);
++    }
++    if (key == "adapter_name") return value.starts_with("/dev/dri/renderD") && number(value.substr(16),128,255);
++    if (key == "output_name") return value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == value.npos;
++    if (key == "sw_preset") return one_of({"ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow"});
++    if (key == "sw_tune") return one_of({"film","animation","grain","stillimage","fastdecode","zerolatency"});
++    if (key == "vaapi_quality") return one_of({"auto","speed","balanced","quality"});
++    if (key == "vaapi_rc") return one_of({"auto","avbr","vbr","cbr","cqp","icq","qvbr"});
++    if (key == "vk_tune") return number(value,0,3);
++    if (key == "vk_rc_mode") return one_of({"0","1","2","4"});
++    if (key == "vk_quality") return one_of({"speed","balanced","quality"});
++    return false;
++  }
++
++  inline std::string encode(const config::config_map_t &settings) {
++    std::string result = "V1\n";
++    for (auto &[key,value]: settings)
++      if (permitted(key,value)) result += key + "=" + value + "\n";
++    return result;
++  }
++
++  inline config::config_map_t decode(std::string_view source) {
++    config::config_map_t result;
++    if (!source.starts_with("V1\n") || !source.ends_with('\n') || source.size() > 4096) return result;
++    source.remove_prefix(3);
++    while (!source.empty()) {
++      auto line = source.substr(0,source.find('\n'));
++      auto split = line.find('=');
++      if (split != line.npos && permitted(line.substr(0,split),line.substr(split+1)))
++        result.emplace(line.substr(0,split),line.substr(split+1));
++      source.remove_prefix(line.size()+1);
++    }
++    return result;
++  }
++
++  inline config::config_map_t read() {
++    if (geteuid() != 0) return {};
++    std::ifstream input("/etc/parsec-host/owner.json");
++    auto owner = nlohmann::json::parse(input, nullptr, false);
++    if (owner.is_discarded() || !owner.contains("uid") || !owner["uid"].is_number_unsigned()) return {};
++    const auto uid = owner["uid"].get<uid_t>();
++    if (uid < 1000) return {};
++    int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++    if (fd < 0) return {};
++    auto close_fd = util::fail_guard([&] { ::close(fd); });
++    sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    std::snprintf(addr.sun_path,sizeof(addr.sun_path),"/run/user/%u/parsec-moonlight.sock",uid);
++    ucred peer {};
++    socklen_t size = sizeof(peer);
++    if (::connect(fd,reinterpret_cast<sockaddr *>(&addr),sizeof(addr)) ||
++        ::getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&size) || peer.uid != uid ||
++        ::send(fd,"V",1,MSG_NOSIGNAL) != 1) return {};
++    pollfd wait {fd, POLLIN, 0};
++    if (::poll(&wait,1,500) <= 0) return {};
++    char data[4096];
++    auto n = ::recv(fd,data,sizeof(data),MSG_TRUNC);
++    if (n <= 0 || size_t(n) > sizeof(data)) return {};
++    return decode({data,size_t(n)});
++  }
++}
+diff --git a/src/logging.cpp b/src/logging.cpp
+index 6e01979..269a292 100644
+--- a/src/logging.cpp
++++ b/src/logging.cpp
+@@ -159,8 +159,10 @@ namespace logging {
+     }
+ 
+     const auto log_path = std::filesystem::path {std::u8string {log_file.begin(), log_file.end()}};
+-    if (const auto rotation_error = rotate_log_file(log_path)) {
+-      std::cerr << "Failed to rotate log file '" << log_file << "': " << rotation_error.message() << '\n';
++    if (!log_file.empty()) {
++      if (const auto rotation_error = rotate_log_file(log_path)) {
++        std::cerr << "Failed to rotate log file '" << log_file << "': " << rotation_error.message() << '\n';
++      }
+     }
+ 
+ #ifndef __ANDROID__
+@@ -175,7 +177,7 @@ namespace logging {
+     sink->locked_backend()->add_stream(stream);
+ #endif
+ 
+-    sink->locked_backend()->add_stream(boost::make_shared<std::ofstream>(log_file));
++    if (!log_file.empty()) sink->locked_backend()->add_stream(boost::make_shared<std::ofstream>(log_file));
+     sink->set_filter(severity >= min_log_level);
+     sink->set_formatter(&formatter);
+ 
+diff --git a/src/lowlat_video.h b/src/lowlat_video.h
+new file mode 100644
+index 0000000..510b90a
+--- /dev/null
++++ b/src/lowlat_video.h
+@@ -0,0 +1,103 @@
++#pragma once
++
++#include <array>
++#include <cerrno>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <poll.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++#include <vector>
++
++namespace lowlat {
++  struct frame {
++    std::vector<uint8_t> data;
++    int width = 0;
++    int height = 0;
++    bool idr = false;
++  };
++
++  // Each local connection owns a seat in lowlat. Closing this fd returns it.
++  // Only video travels here. Sunshine owns RTSP, pairing and wire packetization.
++  class feed {
++    int fd = -1;
++
++    template<class Stop>
++    bool read_all(uint8_t *data, size_t left, const Stop &stop) const {
++      auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
++      while (left && !stop() && std::chrono::steady_clock::now() < deadline) {
++        pollfd p {fd, POLLIN, 0};
++        int ready = ::poll(&p, 1, 100);
++        if (!ready || (ready < 0 && errno == EINTR)) {
++          continue;
++        }
++        if (ready < 0 || !(p.revents & POLLIN)) {
++          return false;
++        }
++        auto count = ::recv(fd, data, left, MSG_DONTWAIT);
++        if (count < 0 && (errno == EINTR || errno == EAGAIN)) {
++          continue;
++        }
++        if (count <= 0) {
++          return false;
++        }
++        data += count;
++        left -= count;
++      }
++      return left == 0;
++    }
++
++  public:
++    feed() = default;
++    explicit feed(int connected): fd(connected) {}
++    feed(const feed &) = delete;
++    feed &operator=(const feed &) = delete;
++    ~feed() {
++      if (fd >= 0) {
++        ::close(fd);
++      }
++    }
++
++    bool connect() {
++      sockaddr_un addr {};
++      addr.sun_family = AF_UNIX;
++      constexpr char path[] = "/run/parsec-host/video.sock";
++      static_assert(sizeof(path) <= sizeof(addr.sun_path));
++      std::memcpy(addr.sun_path, path, sizeof(path));
++      fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++      if (fd < 0 || ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr))) {
++        return false;
++      }
++      ucred peer {};
++      socklen_t size = sizeof(peer);
++      return ::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0 && peer.uid == 0;
++    }
++
++    bool refresh() const {
++      return ::send(fd, "I", 1, MSG_NOSIGNAL | MSG_DONTWAIT) == 1;
++    }
++
++    template<class Stop>
++    bool receive(frame &out, const Stop &stop) const {
++      std::array<uint8_t, 16> header {};
++      if (!read_all(header.data(), header.size(), stop) || std::memcmp(header.data(), "LLV1", 4)) {
++        return false;
++      }
++      auto le16 = [&](size_t offset) -> uint32_t {
++        return header[offset] | (header[offset + 1] << 8);
++      };
++      uint32_t len = le16(4) | (le16(6) << 16);
++      out.width = le16(8);
++      out.height = le16(10);
++      uint32_t flags = le16(12) | (le16(14) << 16);
++      if (flags > 1 || !out.width || !out.height || !len || len > 16 * 1024 * 1024) {
++        return false;
++      }
++      out.idr = flags == 1;
++      out.data.resize(len);
++      return read_all(out.data.data(), len, stop);
++    }
++  };
++}
+diff --git a/src/main.cpp b/src/main.cpp
+index 841e5c8..f8ddca4 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -45,6 +45,10 @@
+ #include "system_tray.h"
+ #include "upnp.h"
+ #include "video.h"
++#ifdef SUNSHINE_LOWLAT
++  #include "shared_engine.h"
++  #include "native_pairing.h"
++#endif
+ 
+ using namespace std::literals;
+ 
+@@ -246,6 +250,17 @@ int main(int argc, char *argv[]) {
+ 
+   mail::man = std::make_shared<safe::mail_raw_t>();
+ 
++#ifdef SUNSHINE_LOWLAT
++  if (argc == 5 && !std::strcmp(argv[1], "--shared-engine")) {
++    auto log_guard = logging::init(2, "");
++    task_pool.start(1);
++    int result = video::shared_engine(argv[2], std::atoi(argv[3]), std::atoi(argv[4]));
++    task_pool.stop();
++    task_pool.join();
++    return result;
++  }
++#endif
++
+   // parse config file
+   if (config::parse(argc, argv)) {
+     return 0;
+@@ -266,6 +281,9 @@ int main(int argc, char *argv[]) {
+ 
+   // Log modified_config_settings
+   config::log_config_settings(config::modified_config_settings, false);
++#ifdef SUNSHINE_LOWLAT
++  native_pairing::capture_profile = engine_options::encode(config::modified_config_settings);
++#endif
+   config::modified_config_settings.clear();
+ 
+   if (!config::sunshine.cmd.name.empty()) {
+@@ -493,7 +511,11 @@ int main(int argc, char *argv[]) {
+   }
+ 
+   std::jthread httpThread {nvhttp::start};
++#ifdef SUNSHINE_LOWLAT
++  std::jthread configThread {native_pairing::start};
++#else
+   std::jthread configThread {confighttp::start};
++#endif
+   std::jthread rtspThread {rtsp_stream::start};
+ 
+ #ifdef _WIN32
+diff --git a/src/native_pairing.h b/src/native_pairing.h
+new file mode 100644
+index 0000000..2bb0b29
+--- /dev/null
++++ b/src/native_pairing.h
+@@ -0,0 +1,102 @@
++#pragma once
++#include "engine_options.h"
++#include "rtsp.h"
++#include <poll.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++namespace native_pairing {
++  // Initialized once, before any transport threads start.
++  inline std::string capture_profile;
++  // The device name is supplied by a network peer. Keep it single-line and
++  // free of formatting characters before passing it to the native UI.
++  inline std::string label(std::string_view name) {
++    std::string result;
++    for (unsigned char c : name.substr(0, 48)) {
++      result.push_back(c >= 32 && c < 127 && c != '%' && c != '#' ? c : '_');
++    }
++    return result.empty() ? "Moonlight" : result;
++  }
++
++  inline std::string handle(std::string_view request) {
++    if (request == "V") return capture_profile;
++    auto pending = nvhttp::get_pending_pairings();
++    if (request == "R") {
++      if (rtsp_stream::session_count() || !pending.empty()) return "BUSY";
++      return "RELOAD";
++    }
++    if (request == "S") {
++      nlohmann::json state = {{"paired", nvhttp::get_all_clients().size()}, {"waiting", pending.size()}};
++      if (!pending.empty()) {
++        auto &p = pending.front();
++        state["id"] = p.id;
++        state["name"] = label(p.name);
++        state["address"] = label(p.address);
++      }
++      return state.dump();
++    }
++    if (request.size() != 33 && request.size() != 37) return "ERR";
++    auto id = request.substr(1, 32);
++    if (!nvhttp::is_valid_pairing_id(id)) return "ERR";
++    for (auto &p : pending) {
++      if (p.id != id) continue;
++      if (request[0] == 'C' && request.size() == 33)
++        return nvhttp::cancel_pairing(id) ? "OK" : "ERR";
++      auto pin = request.substr(33);
++      if (request[0] == 'P' && nvhttp::is_valid_pairing_pin(pin))
++        return nvhttp::pin(id, std::string(pin), label(p.name)) ? "OK" : "ERR";
++    }
++    return "ERR";
++  }
++
++  inline void start() {
++    auto shutdown = mail::man->event<bool>(mail::shutdown);
++    const auto uid = getuid();
++    if (!uid || uid != geteuid()) return;
++    const auto dir = "/run/user/" + std::to_string(uid);
++    struct stat st {};
++    if (lstat(dir.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != uid || (st.st_mode & 0077)) return;
++    sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/parsec-moonlight.sock", dir.c_str());
++    const int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++    if (listener < 0) return;
++    auto close_listener = util::fail_guard([&] { close(listener); });
++    if (!lstat(addr.sun_path, &st)) {
++      if (!S_ISSOCK(st.st_mode) || st.st_uid != uid) return;
++      if (!connect(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) || errno != ECONNREFUSED) return;
++      unlink(addr.sun_path);
++    }
++    if (bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr))) return;
++    auto cleanup = util::fail_guard([&] { unlink(addr.sun_path); });
++    if (chmod(addr.sun_path, 0600) || listen(listener, 4)) return;
++    BOOST_LOG(info) << "Moonlight pairing ready in Parsec Host";
++    while (!shutdown->peek()) {
++      pollfd ready {listener, POLLIN, 0};
++      if (poll(&ready, 1, 250) <= 0) continue;
++      const int client = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
++      if (client < 0) continue;
++      auto release = util::fail_guard([&] { close(client); });
++      ucred peer {};
++      socklen_t len = sizeof(peer);
++      if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &len) || (peer.uid != uid && peer.uid != 0)) continue;
++      pollfd readable {client, POLLIN, 0};
++      if (poll(&readable, 1, 500) <= 0) continue;
++      char buf[37];
++      auto n = recv(client, buf, sizeof(buf), MSG_TRUNC | MSG_DONTWAIT);
++      if (n < 1 || size_t(n) > sizeof(buf)) continue;
++      // The service account may only request the bounded video parameters.
++      if (peer.uid != uid && !(n == 1 && buf[0] == 'V')) continue;
++      try {
++        auto reply = handle({buf, size_t(n)});
++        send(client, reply.data(), reply.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
++        if (reply == "RELOAD") std::raise(SIGINT);
++      } catch (const std::exception &) {
++        send(client, "ERR", 3, MSG_NOSIGNAL | MSG_DONTWAIT);
++      }
++      explicit_bzero(buf, sizeof(buf));
++    }
++  }
++}
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+index 0a80059..740c79d 100644
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -13,6 +13,9 @@
+ #endif
+ 
+ // standard includes
++#ifdef SUNSHINE_LOWLAT
++  #include "../../shared_engine.h"
++#endif
+ #include <array>
+ #include <cerrno>
+ #include <cstring>
+@@ -1513,6 +1516,9 @@ namespace platf {
+    * @brief Initialize the Linux high-precision timer file descriptor.
+    */
+   std::unique_ptr<deinit_t> init() {
++#ifdef SUNSHINE_LOWLAT
++    if (!video::producer) return std::make_unique<deinit_t>();
++#endif
+     // enable low latency mode for AMD
+     // https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/30039
+     lizardbyte::common::set_env("AMD_DEBUG", "lowlatencyenc");
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index cb18d46..8e7b6ff 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -1242,6 +1242,14 @@ namespace rtsp_stream {
+       config.monitor.bitrate = (int) configuredBitrateKbps;
+     }
+ 
++#ifdef SUNSHINE_LOWLAT
++    if (config.monitor.videoFormat != video::format_h264 || config.monitor.dynamicRange ||
++        config.monitor.chromaSamplingType) {
++      BOOST_LOG(warning) << "Shared video requires H.264 SDR 4:2:0";
++      respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
++      return;
++    }
++#endif
+     if (config.monitor.videoFormat == video::format_hevc && video::active_hevc_mode == 1) {
+       BOOST_LOG(warning) << "HEVC is disabled, yet the client requested HEVC"sv;
+ 
+diff --git a/src/shared_engine.h b/src/shared_engine.h
+new file mode 100644
+index 0000000..7911bfc
+--- /dev/null
++++ b/src/shared_engine.h
+@@ -0,0 +1,8 @@
++#pragma once
++namespace video {
++  inline bool producer = false;
++  int shared_engine(const char *output, int fps, int kbps);
++}
++namespace config {
++  void shared_nv_defaults();
++}
+diff --git a/src/shared_engine.inc b/src/shared_engine.inc
+new file mode 100644
+index 0000000..4013d3a
+--- /dev/null
++++ b/src/shared_engine.inc
+@@ -0,0 +1,76 @@
++// Only the capture process runs this code. File descriptor 0 is an inherited,
++// private socketpair, not a listener. No application, account, or desktop
++// configuration is loaded by this process.
++namespace video {
++  static bool write_frame_part(const void *buf, size_t left) {
++    auto p = static_cast<const uint8_t *>(buf);
++    while (left) {
++      auto n = ::send(0, p, left, MSG_NOSIGNAL);
++      if (n < 0 && errno == EINTR) continue;
++      if (n <= 0) return false;
++      p += n;
++      left -= n;
++    }
++    return true;
++  }
++
++  int shared_engine(const char *output, int fps, int kbps) {
++    if (fps < 1 || fps > 500 || kbps < 100 || kbps > 1000000) return 2;
++    producer = true;
++    auto options = engine_options::read();
++    config::apply_video_settings(options);
++    config::video.capture = "kms";
++    auto &name = config::video.encoder;
++    if (name.empty()) name = "nvenc";
++    encoder_t *selected = &nvenc;
++    if (name == "software") selected = &software;
++    if (name == "vaapi") selected = &vaapi;
++#ifdef SUNSHINE_BUILD_VULKAN
++    if (name == "vulkan") selected = &vulkan;
++#endif
++    if (config::video.output_name.empty()) config::video.output_name = output;
++    output = config::video.output_name.c_str();
++    BOOST_LOG(info) << "Shared encoder " << name << ", NVENC preset " << config::video.nv.quality_preset
++                    << ", maximum bitrate " << config::video.max_bitrate << " kbps";
++    auto platform = platf::init();
++    if (!platform) return 3;
++    auto displays = platf::display_names(selected->platform_formats->dev_type);
++    if (displays.empty() || (*output && std::ranges::find(displays, output) == displays.end())) {
++      BOOST_LOG(error) << "KMS output unavailable: " << output;
++      return 4;
++    }
++    if (!*output) config::video.output_name = displays.front();
++
++    // The installed profile is H.264 high, SDR Rec.709 full range with
++    // native encoder VUI. Opening the actual session checks hardware support.
++    selected->h264[encoder_t::PASSED] = true;
++    selected->h264[encoder_t::REF_FRAMES_RESTRICT] = true;
++    selected->h264[encoder_t::VUI_PARAMETERS] = true;
++    config_t cfg {1920, 1080, fps, 0, kbps, 1, 1, 3, format_h264, 0, 0, 0};
++    auto events = std::make_shared<safe::mail_raw_t>();
++    auto shutdown = events->event<bool>(mail::shutdown);
++    auto idr = events->event<bool>(mail::idr);
++    auto packets = mail::man->queue<packet_t>(mail::video_packets);
++    idr->raise(true);
++    std::jthread capture_thread([&] { capture_async(events, cfg, *selected, nullptr); });
++    uint32_t last_size = 0;
++    while (!shutdown->peek()) {
++      char cmd[64];
++      auto received = ::recv(0, cmd, sizeof(cmd), MSG_DONTWAIT);
++      if (!received || (received < 0 && errno != EAGAIN && errno != EINTR)) break;
++      if (received > 0 && std::memchr(cmd, 'I', received)) idr->raise(true);
++      auto packet = packets->pop(100ms);
++      if (!packet) continue;
++      const auto size = native_size.load();
++      if (!size || (last_size && size != last_size)) break;
++      last_size = size;
++      auto bytes = packet->data_size();
++      if (bytes <= 0 || bytes > 16777216) break;
++      // LLV1, payload length, native width and height, IDR flag (little endian).
++      const uint32_t header[] = {0x31564c4c, uint32_t(bytes), size, uint32_t(packet->is_idr())};
++      if (!write_frame_part(header, sizeof(header)) || !write_frame_part(packet->data(), bytes)) break;
++    }
++    shutdown->raise(true);
++    return last_size ? 0 : 5;
++  }
++}
+diff --git a/src/video.cpp b/src/video.cpp
+index 9b3201b..1952d8f 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -33,6 +33,12 @@ extern "C" {
+ #include "globals.h"
+ #include "input.h"
+ #include "logging.h"
++#ifdef SUNSHINE_LOWLAT
++  #include "lowlat_video.h"
++  #include "shared_engine.h"
++  #include "engine_options.h"
++  static std::atomic<uint32_t> native_size {};
++#endif
+ #include "nvenc/nvenc_encoder.h"
+ #include "platform/common.h"
+ #include "sync.h"
+@@ -3257,6 +3263,15 @@ namespace video {
+         display = ref->display_wp->lock();
+       }
+ 
++#ifdef SUNSHINE_LOWLAT
++      if (producer) {
++        config.width = display->width;
++        config.height = display->height;
++        if (config.width < 2 || config.width > 16384 || config.height < 2 || config.height > 16384) return;
++        config::cap_stream_resolution(config.width, config.height);
++        native_size.store(uint32_t(config.width) | (uint32_t(config.height) << 16));
++      }
++#endif
+       auto encode_device = make_encode_device(*display, encoder, config);
+       if (!encode_device) {
+         return;
+@@ -3302,6 +3317,48 @@ namespace video {
+     config_t config,
+     stream::session_t *channel_data
+   ) {
++#ifdef SUNSHINE_LOWLAT
++    lowlat::feed source;
++    if (!source.connect()) {
++      BOOST_LOG(error) << "Shared Sunshine video source unavailable";
++      return;
++    }
++    auto shutdown = mail->event<bool>(mail::shutdown);
++    auto idr = mail->event<bool>(mail::idr);
++    auto packets = mail::man->queue<packet_t>(mail::video_packets);
++    auto viewport = mail->event<input::touch_port_t>(mail::touch_port);
++    mail->event<hdr_info_t>(mail::hdr)->raise(std::make_unique<hdr_info_raw_t>(false));
++    int64_t index = 1;
++    int width = 0, height = 0;
++    lowlat::frame frame;
++    const auto stopped = [&]() {
++      if (idr->peek()) {
++        idr->pop();
++        if (!source.refresh()) {
++          return true;
++        }
++      }
++      return shutdown->peek();
++    };
++    while (source.receive(frame, stopped)) {
++      if (width != frame.width || height != frame.height) {
++        width = frame.width;
++        height = frame.height;
++        BOOST_LOG(info) << "Shared Sunshine video " << width << "x" << height << " H.264";
++        viewport->raise(input::touch_port_t {
++          {0, 0, width, height, width, height}, width, height,
++          0.0f, 0.0f, 1.0f, 1.0f, width, height
++        });
++      }
++      auto packet = std::make_unique<packet_raw_generic>(std::move(frame.data), index++, frame.idr);
++      packet->channel_data = channel_data;
++      packet->frame_timestamp = std::chrono::steady_clock::now();
++      packets->raise(std::move(packet));
++    }
++    if (!shutdown->peek()) {
++      BOOST_LOG(error) << "Lost shared Sunshine video source";
++    }
++#else
+     auto idr_events = mail->event<bool>(mail::idr);
+     auto encoder = encoder_for_config(config);
+     if (!encoder || !encoder_supports_video_format(*encoder, config.videoFormat)) {
+@@ -3336,6 +3393,7 @@ namespace video {
+       // Wait for join signal
+       join_event.view();
+     }
++#endif
+   }
+ 
+   /**
+@@ -3695,6 +3753,16 @@ namespace video {
+   }
+ 
+   int probe_encoders() {
++#ifdef SUNSHINE_LOWLAT
++    // Never probe, capture or encode a second image in the Moonlight adapter.
++    static const bool initialized = [] {
++      probed_codec_modes() = {true, 1, 1};
++      active_hevc_mode = active_av1_mode = 1;
++      BOOST_LOG(info) << "Using the shared Sunshine KMS and NVENC worker via the local video socket";
++      return true;
++    }();
++    return initialized ? 0 : -1;
++#else
+     if (!allow_encoder_probing(display_device::enumerate_devices())) {
+       // Error already logged
+       return -1;
+@@ -3962,6 +4030,7 @@ namespace video {
+     }
+ 
+     return 0;
++#endif
+   }
+ 
+   /**
+@@ -4185,3 +4254,7 @@ namespace video {
+   }
+ 
+ }  // namespace video
++
++#ifdef SUNSHINE_LOWLAT
++  #include "shared_engine.inc"
++#endif

@@ -1,6 +1,20 @@
 #ifndef PARSEC_HOST_BRIDGE_H
 #define PARSEC_HOST_BRIDGE_H
 #include <stdint.h>
+#define SUN_FIELDS 104
+#define SUN_GROUPS 14
+#define SUN_CHOICES 24
+struct SunField {
+    char key[64], title[80], hint[160], value[4096], fallback[128];
+    char labels[SUN_CHOICES][56];
+    int32_t group, locked, count, selected, initial, standard, changed;
+};
+struct SunPage {
+    int32_t count, groups, group;
+    uint32_t revision, saved;
+    char names[SUN_GROUPS][64], filter[64], message[256];
+    struct SunField rows[SUN_FIELDS];
+};
 struct Bridge {
     uint32_t magic, version, seq, ack, action, configured, running, busy;
     char status[256], name[128], output[64];
@@ -49,7 +63,10 @@ struct Bridge {
     char audio_device[128];
     uint32_t audio_count;
     char audio_ids[8][128], audio_labels[8][96];
+    uint32_t sunshine, moon_generation, moon_edit, moon_send;
+    char moon_status[160], moon_pin[8];
+    struct SunPage sun;
 };
-#define BRIDGE_VERSION 8
+#define BRIDGE_VERSION 11
 #define BRIDGE_GUESTS_MAX 8
 #endif

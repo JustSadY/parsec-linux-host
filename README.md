@@ -1,5 +1,12 @@
 # Parsec Linux Host
 
+**Optional shared video service for Parsec and Moonlight** — See
+[installation, verification and rollback](unified/README.tr.md) (Turkish).
+`make unified` builds a separate extension for existing installations.
+Sunshine captures the screen with KMS and encodes one NVENC H.264 stream under `parsec-host.service`. The native Host tab handles Moonlight PIN approvals and 59 editable Sunshine settings. Choose a category under Settings → Host → Settings section or search within a Sunshine category. Changes save automatically. Moonlight refresh waits for active sessions and pending PIN requests while Parsec is open. This upgrade requires the previous single-service installation.
+When using the extension, leave the standalone user services disabled.
+The ordinary package instructions below describe the Parsec-only setup.
+
 Adds **Settings → Host inside the actual Parsec Linux client**, using a compiled
 C extension and the client's existing native drawing functions. Hosting uses
 the source-built [lowlat backend](https://github.com/nomi-san/lowlat).

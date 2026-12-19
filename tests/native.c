@@ -16,12 +16,14 @@ void same_line(float a,float b){(void)a;(void)b;}
 void begin_group(void){} void end_group(void){} void pop_id(void){}
 void pop_vars(int a){(void)a;} void pop_colors(int a){(void)a;} void unindent(float a){(void)a;}
 float cursor_x(void){return 0;} float cursor_y(void){return 0;} void cursor_set(const float*a){(void)a;}
-static int combo_calls;
+static int combo_calls, select_nv;
 /* Pick the third entry of the guest-count and audio combos, as a click would. */
 unsigned char combo(const char*a,int*b,const char*const*c,int d,int e){(void)a;(void)e;combo_calls++;
+ if(d==7&&select_nv){*b=5;return 1;}
  if(d>2&&(!strcmp(c[0],"1")||!strcmp(c[0],"Default output"))){*b=2;return 1;}return 0;}
 unsigned char input(const char*a,const char*b,char*c,size_t d,int e,void*f,void*g){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;return 0;}
-unsigned char button(float a,const char*b,int c){(void)a;(void)b;(void)c;return 0;}
+static const char *pressed;
+unsigned char button(float a,const char*b,int c){(void)a;return !c&&pressed&&!strcmp(pressed,b);}
 char *vendor_getenv(const char*a){(void)a;return NULL;} float vendor_roundf(float a){return a;}
 void vendor_card(float a,float b,unsigned char*c,void*d,void*e,void*f,void*g,int h){(void)a;(void)b;(void)d;(void)e;(void)g;(void)h;card_calls++;card_local=((unsigned char*)f)[0x2f5]&&!*c;}
 void vendor_host_list(unsigned char*a,void*b,uint32_t*c,void*d){(void)a;(void)b;(void)c;(void)d;}
@@ -62,6 +64,20 @@ int main(void){
  strcpy(page.audio_ids[0],"first.monitor");strcpy(page.audio_labels[0],"First");strcpy(page.audio_ids[1],"second.monitor");strcpy(page.audio_labels[1],"Second");
  bridge=&page;host_page(1,0);assert(combo_calls>10&&page.max_guests==3&&!strcmp(page.audio_device,"second.monitor"));
  page.audio_count=99;page.max_guests=42;host_page(1,0);assert(page.max_guests==3);bridge=&b;
+ bridge=&page;page.sunshine=1;page.moon_generation=9;host_page(1,0);
+ pressed="Pair device";strcpy(page.moon_pin,"3a02");host_page(1,0);assert(!page.seq);
+ strcpy(page.moon_pin,"0302");page.moon_generation=10;host_page(1,0);assert(!page.seq&&!page.moon_pin[0]);
+ strcpy(page.moon_pin,"0302");host_page(1,0);assert(page.action==14&&page.moon_send==10);idle(&page);
+ pressed="Reject";host_page(1,0);assert(page.action==15&&page.moon_send==10);
+ idle(&page); pressed=NULL;page.sun.groups=2;page.sun.count=1;page.sun.group=1;
+ struct SunField *nv=&page.sun.rows[0];nv->group=1;nv->count=7;nv->initial=3;nv->selected=3;
+ strcpy(nv->key,"nvenc_preset");strcpy(nv->title,"Preset");strcpy(page.sun.filter,"NvENC");
+ select_nv=1;host_page(1,0);assert(nv->selected==5&&nv->changed&&page.sun.revision==1);
+ nv->locked=1;host_page(1,0);assert(page.sun.revision==1);
+ nv->locked=0;strcpy(page.sun.filter,"somethingelse");host_page(1,0);assert(page.sun.revision==1);
+ assert(page.seq==page.ack);
+ printf("Sunshine autosave events, search and hidden fields passed.\n");
+ printf("Moonlight UI passed PIN validation, request changes, pairing and rejection.\n");
  printf("Native Host page: guest count and audio device selections reach the bridge.\n");
  printf("Native adapters: local identity, native actions, clipboard, guest records, full-width decisions and live permissions passed.\n");
 }

@@ -101,7 +101,17 @@ typedef struct {
     json_t *settings;
     ph_tray tray;
     double tray_retry;
+    json_t *sun_manifest;
+    uint32_t sun_seen, sun_attempted;
+    double sun_deadline, sun_apply;
+    char moon_id[33];
+    uint32_t moon_serial;
 } ph_bridge;
+void ph_sun_load(ph_bridge *);
+void ph_sun_tick(ph_bridge *,double,int);
+int ph_moonlight_reload(void);
+void ph_moonlight_refresh(ph_bridge *);
+void ph_moonlight_action(ph_bridge *,unsigned,ph_error *);
 int ph_bridge_start(ph_bridge *, ph_context *, int, ph_error *);
 void ph_bridge_stop(ph_bridge *);
 json_t *ph_bridge_form(ph_bridge *, const struct Bridge *, ph_error *);

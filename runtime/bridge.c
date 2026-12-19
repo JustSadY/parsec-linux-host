@@ -85,6 +85,7 @@ static void refresh_audio(ph_bridge *w){
     ph_bridge_publish_audio(w->state,outputs);json_decref(outputs);
 }
 int ph_bridge_refresh(ph_bridge *w,int settings,int preserve_message,ph_error *e){
+    ph_moonlight_refresh(w);
     json_t *result=ph_helper_call(w->ctx,"status",NULL,0,e);if(!result)return -1;struct Bridge *b=w->state;
     b->configured=json_is_true(json_object_get(result,"configured"));const char *service=json_string_value(json_object_get(json_object_get(result,"service"),"ActiveState"));b->running=service&&!strcmp(service,"active");
     if(!preserve_message){char text[256];snprintf(text,sizeof text,"Linux host: %s | %s",service?service:"unknown",b->configured?"Host account connected":"Connect the Host account first");ph_bridge_message(b,text);}
@@ -142,7 +143,7 @@ static void *worker(void *arg){
     ph_bridge *w=arg;struct Bridge *b=w->state;json_t *seen=NULL,*attempted=NULL;double changed=ph_now(),next_poll=ph_now()+2,next_audio=ph_now()+10;int sticky=0;char form_error[PH_ERROR_SIZE]="";
     while(!w->stopped){
         struct timespec delay={0,100000000};nanosleep(&delay,NULL);if(w->stopped)break;
-        ph_error e={0};struct Bridge snapshot;memcpy(&snapshot,b,sizeof snapshot);json_t *form=ph_bridge_form(w,&snapshot,&e);
+        ph_error e={0};struct Bridge snapshot;memcpy(&snapshot,b,offsetof(struct Bridge,sun));json_t *form=ph_bridge_form(w,&snapshot,&e);
         int form_changed=form?(!seen||!json_equal(form,seen)):0;
         /* An edit that cannot be saved says why, once, instead of silently
          * never saving. */
@@ -157,6 +158,7 @@ static void *worker(void *arg){
             else if(action==5){if(login_terminal(&e))sticky=1;else{ph_bridge_message(b,"Complete Host login in the terminal. Status updates automatically.");sticky=0;}}
             else if(action==2||action==3){json_t *reply=ph_helper_call(w->ctx,action==2?"start":"stop",NULL,1,&e);if(!reply)sticky=1;else{json_decref(reply);if(ph_bridge_refresh(w,0,0,&e))sticky=1;else sticky=0;}}
             else if(action==10){if(ph_tray_kick(&w->tray,b->kick_guest,&e))sticky=1;else{ph_bridge_message(b,"Guest removed.");sticky=0;}}
+            else if(action==14||action==15){ph_moonlight_action(w,action,&e);sticky=1;}
             else if(action>=6){if(ph_bridge_extra_action(w,action,&e))sticky=1;else sticky=0;}
             else {ph_fail(&e,"Unknown native Host action");sticky=1;}
             if(*e.text)ph_bridge_message(b,e.text);
@@ -165,6 +167,7 @@ static void *worker(void *arg){
             b->busy=1;json_decref(attempted);attempted=json_incref(form);
             if(save_snapshot(w,form,&e)){ph_bridge_message(b,e.text);sticky=1;}else sticky=0;b->busy=0;
         }
+        ph_sun_tick(w,ph_now(),0);
         /* The live room, from lowlatd's own channel while hosting runs. */
         if(b->running&&w->tray.fd<0&&ph_now()>=w->tray_retry){ph_error ignored={0};if(ph_tray_open(&w->tray,PH_SESSION_SOCKET,&ignored))w->tray_retry=ph_now()+3;}
         if(w->tray.fd>=0){
@@ -179,6 +182,7 @@ static void *worker(void *arg){
         }
         json_decref(form);
     }
+    ph_sun_tick(w,ph_now(),1);
     json_decref(seen);json_decref(attempted);return NULL;
 }
 int ph_bridge_start(ph_bridge *w,ph_context *c,int read_only,ph_error *e){
@@ -189,10 +193,14 @@ int ph_bridge_start(ph_bridge *w,ph_context *c,int read_only,ph_error *e){
     ph_path(w->path,sizeof w->path,w->directory,"bridge");int fd=open(w->path,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);if(fd<0){rmdir(w->directory);return ph_fail(e,"Cannot create Host bridge");}
     if(ftruncate(fd,sizeof(struct Bridge))){close(fd);unlink(w->path);rmdir(w->directory);return ph_fail(e,"Cannot size Host bridge");}
     w->state=mmap(NULL,sizeof(struct Bridge),PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);close(fd);if(w->state==MAP_FAILED){w->state=NULL;unlink(w->path);rmdir(w->directory);return ph_fail(e,"Cannot map Host bridge");}
+    w->state->sunshine=getenv("PARSEC_SUNSHINE_UI")!=NULL;
     w->state->magic=0x50484f53;w->state->version=BRIDGE_VERSION;w->settings=ph_settings_default();ph_bridge_load_form(w->state,w->settings);ph_bridge_message(w->state,"Loading Linux host status...");
-    c->cancel=&w->stopped;if(ph_bridge_refresh(w,1,0,e))ph_bridge_message(w->state,e->text);refresh_audio(w);
+    c->cancel=&w->stopped;
+    if(w->state->sunshine)ph_sun_load(w);
+    if(ph_bridge_refresh(w,1,0,e))ph_bridge_message(w->state,e->text);
+    refresh_audio(w);
     if(pthread_create(&w->thread,NULL,worker,w)){ph_bridge_stop(w);return ph_fail(e,"Cannot start Host status worker");}w->started=1;return 0;
 }
-void ph_bridge_stop(ph_bridge *w){w->stopped=1;if(w->started)pthread_join(w->thread,NULL);w->started=0;ph_tray_close(&w->tray);if(w->ctx)w->ctx->cancel=NULL;if(w->state)munmap(w->state,sizeof(struct Bridge));w->state=NULL;json_decref(w->settings);w->settings=NULL;if(*w->path)unlink(w->path);if(*w->directory)rmdir(w->directory);}
+void ph_bridge_stop(ph_bridge *w){w->stopped=1;if(w->started)pthread_join(w->thread,NULL);w->started=0;ph_tray_close(&w->tray);if(w->ctx)w->ctx->cancel=NULL;if(w->state)munmap(w->state,sizeof(struct Bridge));w->state=NULL;json_decref(w->settings);w->settings=NULL;json_decref(w->sun_manifest);w->sun_manifest=NULL;if(*w->path)unlink(w->path);if(*w->directory)rmdir(w->directory);}
 __attribute__((weak)) void ph_bridge_extra_refresh(struct Bridge *b,json_t *result){(void)b;(void)result;}
 __attribute__((weak)) int ph_bridge_extra_action(ph_bridge *w,unsigned action,ph_error *e){(void)w;(void)action;return ph_fail(e,"Unknown native Host action");}

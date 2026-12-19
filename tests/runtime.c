@@ -420,7 +420,7 @@ static void test_gpus_published(void) {
 }
 
 static void test_bridge_abi(void) {
-    CHECK(sizeof(struct Bridge) == 6144, "bridge struct size");
+    CHECK(sizeof(struct Bridge) == 621160, "bridge struct size");
     struct Bridge b;
     memset(&b, 0, sizeof b);
     json_t *status = json_pack("{s:b,s:s,s:s,s:s}", "share_enabled", 1,

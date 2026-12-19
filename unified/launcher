@@ -1,0 +1,8 @@
+#!/usr/bin/bash
+# Preserve the package entry points for other users.
+name=${0##*/}
+if [[ $UID != @UID@ ]]; then exec "/usr/bin/$name" "$@"; fi
+export PARSEC_HOST_VENDOR_DIR=/usr/lib/parsec-sunshine/vendor
+export PARSEC_SUNSHINE_UI=1
+if [[ $name == parsecd ]]; then set -- open "$@"; fi
+exec /usr/lib/parsec-sunshine/parsec-linux-host "$@"

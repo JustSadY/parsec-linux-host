@@ -1,0 +1,571 @@
+diff --git a/crates/daemon/src/channel.rs b/crates/daemon/src/channel.rs
+index 8b43ecd..aec6175 100644
+--- a/crates/daemon/src/channel.rs
++++ b/crates/daemon/src/channel.rs
+@@ -1033,7 +1033,11 @@ mod tests {
+         assert_eq!(greeting.peer.uid, unsafe { libc::getuid() });
+ 
+         let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+-        assert_eq!(mode & 0o777, 0o660, "control socket must exclude other users");
++        assert_eq!(
++            mode & 0o777,
++            0o660,
++            "control socket must exclude other users"
++        );
+ 
+         drop(accepted);
+         joined.join().expect("the client thread");
+@@ -1537,3 +1541,39 @@ mod tests {
+         assert!(greet(&mut b).is_none());
+     }
+ }
++
++/// Only the registered desktop owner can request a local video feed. The
++/// parent directory is root-owned and not writable by the desktop account.
++pub(crate) fn listen_video(seats: lowlat_host::stream::Seats, uid: u32) -> std::io::Result<()> {
++    use std::sync::Arc;
++    const VIDEO: &str = "/run/parsec-host/video.sock";
++    match std::fs::remove_file(VIDEO) {
++        Ok(()) => {}
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
++        Err(e) => return Err(e),
++    }
++    let listener = UnixListener::bind(VIDEO)?;
++    std::fs::set_permissions(VIDEO, std::fs::Permissions::from_mode(0o660))?;
++    std::thread::Builder::new()
++        .name("moonlight-listen".into())
++        .spawn(move || {
++            let shared = Arc::new(seats);
++            for pending in listener.incoming() {
++                let Ok(socket) = pending else { break };
++                if peer_of(&socket).is_none_or(|peer| peer.uid != uid)
++                    || Arc::strong_count(&shared) > 4
++                {
++                    continue;
++                }
++                let room = Arc::clone(&shared);
++                let _ = std::thread::Builder::new()
++                    .name("moonlight-video".into())
++                    .spawn(move || {
++                        if let Err(err) = lowlat_host::stream::moonlight::send(socket, &room) {
++                            lowlat_common::log_info!("Moonlight video closed: {err}");
++                        }
++                    });
++            }
++        })?;
++    Ok(())
++}
+diff --git a/crates/daemon/src/service.rs b/crates/daemon/src/service.rs
+index 57865e2..2cdeff5 100644
+--- a/crates/daemon/src/service.rs
++++ b/crates/daemon/src/service.rs
+@@ -809,6 +809,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
+         }),
+     });
+ 
++    #[cfg(target_os = "linux")]
++    if let Ok(owner) = std::env::var("LOWLAT_OWNER_UID") {
++        let uid = owner.parse::<u32>()?;
++        crate::channel::listen_video(seam.video_seats().ok_or("missing video stream")?, uid)?;
++    }
++
+     let params = Connect {
+         server,
+         session_id: session,
+diff --git a/crates/host/src/admission.rs b/crates/host/src/admission.rs
+index 0d80a78..bd409f4 100644
+--- a/crates/host/src/admission.rs
++++ b/crates/host/src/admission.rs
+@@ -825,6 +825,12 @@ impl core::fmt::Debug for Attempt {
+ }
+ 
+ impl Admission {
++    /// Access to the existing capture loop, without starting a second encoder.
++    #[cfg(target_os = "linux")]
++    pub fn video_seats(&self) -> Option<Seats> {
++        self.stream.as_ref().map(Stream::seats)
++    }
++
+     pub fn new(config: Config) -> Self {
+         let (emit, events) = crate::events::queue();
+         Self::raising(config, emit, Some(events))
+diff --git a/crates/host/src/stream.rs b/crates/host/src/stream.rs
+index 49d857b..a17a514 100644
+--- a/crates/host/src/stream.rs
++++ b/crates/host/src/stream.rs
+@@ -33,6 +33,11 @@
+ //! seat. A guest draining its own ring would race the push that is already in
+ //! flight, and every index lost that way is a pool slot that never comes back.
+ 
++#[cfg(target_os = "linux")]
++pub mod moonlight;
++#[cfg(target_os = "linux")]
++mod sunshine;
++
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+ use std::sync::mpsc;
+@@ -791,7 +796,12 @@ impl Shared {
+         if seat.state.load(Ordering::Acquire) != seat_state::STREAMING {
+             return None;
+         }
+-        let asked = seat.wants_raw.load(Ordering::Relaxed) != 0;
++        let mode = seat.wants_raw.load(Ordering::Acquire);
++        #[cfg(target_os = "linux")]
++        if mode == moonlight::VIDEO_ONLY {
++            return None;
++        }
++        let asked = mode != 0;
+         Some(asked && self.sound.allow_raw.load(Ordering::Relaxed) != 0)
+     }
+ 
+@@ -2162,8 +2172,24 @@ fn run(
+         // status read from the configuration says what was asked for; a guest
+         // can move the codec and the depth underneath it, and only the loop
+         // knows which it is coding right now.
++        #[cfg(target_os = "linux")]
++        let use_sunshine = std::env::var_os("LOWLAT_OWNER_UID").is_some();
++        #[cfg(not(target_os = "linux"))]
++        let use_sunshine = false;
++        if use_sunshine {
++            config.codec = Codec::H264;
++            config.ten_bit = false;
++            config.chroma_444 = false;
++        }
+         publish_colour(shared, &config);
+-        let exit = sys::build(shared, arrivals, &config, &mut roster, &mut own);
++        let exit = if use_sunshine {
++            #[cfg(target_os = "linux")]
++            { sunshine::build(shared, arrivals, &config, &mut roster) }
++            #[cfg(not(target_os = "linux"))]
++            { unreachable!() }
++        } else {
++            sys::build(shared, arrivals, &config, &mut roster, &mut own)
++        };
+         match exit {
+             Exit::Stopped => return,
+             // **A configuration the device refuses ends nobody.** Every bit a
+@@ -6881,6 +6907,92 @@ mod tests {
+         );
+     }
+ 
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn moonlight_and_parsec_receive_one_publication() {
++        use std::io::{Read, Write};
++        use std::os::unix::net::UnixStream;
++        use std::time::Duration;
++        let (shared, stream, arrivals) = parked();
++        let config = test_config(Codec::H264);
++        shared.publish_picture(320, 240);
++        publish_colour(&shared, &config);
++        let parsec = stream
++            .seats()
++            .take(wake_handle(), wake_handle(), Declared::default())
++            .unwrap();
++        parsec.declare(lowlat_core::init::FLAG_FULL_RANGE | lowlat_core::init::FLAG_HEVC);
++        let (mut moon, source) = UnixStream::pair().unwrap();
++        moon.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
++        let seats = stream.seats();
++        let worker = std::thread::spawn(move || moonlight::send(source, &seats));
++        let mut roster = Roster::default();
++        for _ in 0..2 {
++            roster
++                .pending
++                .push(arrivals.recv_timeout(Duration::from_secs(2)).unwrap());
++        }
++        let (mut active, mut guests, mut controllers) = (Vec::new(), Vec::new(), Vec::new());
++        assert!(admit_and_retire(
++            &shared,
++            &arrivals,
++            &config,
++            &mut active,
++            &mut guests,
++            &mut controllers,
++            &mut roster.pending
++        ));
++        assert_eq!(active.len(), 2);
++        until("Moonlight joins", || refresh_asked(&shared, &active));
++        assert_eq!(
++            consensus(&shared, &active),
++            lowlat_core::init::FLAG_FULL_RANGE
++        );
++        let payload = std::env::var_os("LL_TEST_FRAME").map_or_else(
++            || vec![0, 0, 0, 1, 0x65, 7, 8, 9],
++            |path| std::fs::read(path).unwrap(),
++        );
++        let mut writer = shared.pool.acquire().unwrap();
++        assert!(writer.fill(&payload));
++        let mut picked = [0; MAX_SEATS];
++        picked[1] = 1;
++        deliver(&shared, &active, &picked, 2, &mut guests, writer, true);
++        let frame = parsec.next_frame().unwrap();
++        let mut data = vec![0; 16 + payload.len()];
++        moon.read_exact(&mut data).unwrap();
++        assert!(is_keyframe(&frame));
++        assert_eq!(&data[..4], b"LLV1");
++        assert_eq!(
++            u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize,
++            payload.len()
++        );
++        assert_eq!(&data[8..16], &[64, 1, 240, 0, 1, 0, 0, 0]);
++        assert_eq!(&data[16..], frame.bytes());
++        if let Some(path) = std::env::var_os("LL_TEST_PACKET") {
++            std::fs::write(path, &data).unwrap();
++        }
++        moon.write_all(b"I").unwrap();
++        until("Moonlight requests an IDR", || {
++            refresh_asked(&shared, &active)
++        });
++        drop(moon);
++        worker.join().unwrap().unwrap();
++        assert!(admit_and_retire(
++            &shared,
++            &arrivals,
++            &config,
++            &mut active,
++            &mut guests,
++            &mut controllers,
++            &mut roster.pending
++        ));
++        assert_eq!(active.len(), 1);
++        assert_ne!(
++            consensus(&shared, &active) & lowlat_core::init::FLAG_HEVC,
++            0
++        );
++    }
++
+     /// The whole handoff, end to end: a guest takes a seat, the loop admits it
+     /// at the top of a frame, and frames arrive.
+     #[test]
+diff --git a/crates/host/src/stream/moonlight.rs b/crates/host/src/stream/moonlight.rs
+new file mode 100644
+index 0000000..5f1d8f6
+--- /dev/null
++++ b/crates/host/src/stream/moonlight.rs
+@@ -0,0 +1,86 @@
++//! One Moonlight connection holds a video-only seat on the same encoder as
++//! the Parsec guests. No raw images, network credentials or input on this IPC.
++use super::{Codec, Declared, Seats, is_keyframe};
++use lowlat_net::Wake;
++use std::io::{self, Read, Write};
++use std::os::fd::AsRawFd;
++use std::os::unix::net::UnixStream;
++use std::sync::atomic::Ordering;
++use std::time::Duration;
++
++pub(super) const VIDEO_ONLY: u32 = 2;
++
++/// The receiver is Sunshine's authenticated video thread. A stalled receiver
++/// can neither hold a pool buffer during a write nor stall the encode loop.
++pub fn send(mut socket: UnixStream, seats: &Seats) -> io::Result<()> {
++    socket.set_write_timeout(Some(Duration::from_millis(750)))?;
++    let wake = Wake::new()?;
++    let Some(seat) = seats.take(wake.handle()?, wake.handle()?, Declared::default()) else {
++        return Err(io::Error::other("no shared video seat available"));
++    };
++    let slot = &seat.shared.seats[seat.index];
++    slot.wants_raw.store(VIDEO_ONLY, Ordering::Release);
++    // A nonzero baseline declaration participates in the normal codec vote.
++    seat.declare(lowlat_core::init::FLAG_FULL_RANGE);
++    seat.request_refresh();
++    let mut packet = Vec::new();
++    let mut started = false;
++    let mut fds = [
++        libc::pollfd {
++            fd: socket.as_raw_fd(),
++            events: libc::POLLIN,
++            revents: 0,
++        },
++        libc::pollfd {
++            fd: wake.as_raw_fd(),
++            events: libc::POLLIN,
++            revents: 0,
++        },
++    ];
++    while seat.shared.stopping.load(Ordering::Acquire) == 0 && seat.kicked().is_none() {
++        // SAFETY: both descriptors are owned for this entire call and fds
++        // contains exactly two writable pollfd entries.
++        if unsafe { libc::poll(fds.as_mut_ptr(), 2, 500) } < 0 {
++            let error = io::Error::last_os_error();
++            if error.kind() == io::ErrorKind::Interrupted {
++                continue;
++            }
++            return Err(error);
++        }
++        if fds[0].revents != 0 {
++            let mut requests = [0; 64];
++            let count = socket.read(&mut requests)?;
++            if count == 0 || requests[..count].iter().any(|&b| b != b'I') {
++                break;
++            }
++            seat.request_refresh();
++        }
++        wake.take()?;
++        while let Some(frame) = seat.next_frame() {
++            if seat.colour() != Some((Codec::H264, false, false)) {
++                started = false;
++                continue;
++            }
++            let Some((width, height)) = seat.picture() else {
++                continue;
++            };
++            let idr = is_keyframe(&frame);
++            if !started && !idr {
++                seat.request_refresh();
++                continue;
++            }
++            let size = u32::try_from(frame.bytes().len()).map_err(io::Error::other)?;
++            packet.clear();
++            packet.extend_from_slice(b"LLV1");
++            packet.extend_from_slice(&size.to_le_bytes());
++            packet.extend_from_slice(&width.to_le_bytes());
++            packet.extend_from_slice(&height.to_le_bytes());
++            packet.extend_from_slice(&u32::from(idr).to_le_bytes());
++            packet.extend_from_slice(frame.bytes());
++            drop(frame);
++            socket.write_all(&packet)?;
++            started = true;
++        }
++    }
++    Ok(())
++}
+diff --git a/crates/host/src/stream/sunshine.rs b/crates/host/src/stream/sunshine.rs
+new file mode 100644
+index 0000000..38d320e
+--- /dev/null
++++ b/crates/host/src/stream/sunshine.rs
+@@ -0,0 +1,219 @@
++//! The desktop service holds one Sunshine KMS/NVENC worker while occupied.
++//! Both transports read the same immutable encoded frame from the seat pool.
++use super::*;
++use std::io::{self, Read, Write};
++use std::os::fd::OwnedFd;
++use std::os::unix::net::UnixStream;
++use std::process::{Child, Command, Stdio};
++use std::time::{Duration, Instant};
++
++const ENGINE: &str = "/usr/lib/parsec-sunshine/sunshine";
++
++struct Worker(Child);
++impl Drop for Worker {
++    fn drop(&mut self) {
++        // A stuck graphics driver must not leave a second encoder behind.
++        let _ = self.0.kill();
++        let _ = self.0.wait();
++    }
++}
++
++fn header(h: &[u8; 16]) -> io::Result<(usize, u32, u32, bool)> {
++    let [
++        b'L',
++        b'L',
++        b'V',
++        b'1',
++        l0,
++        l1,
++        l2,
++        l3,
++        w0,
++        w1,
++        h0,
++        h1,
++        k @ 0..=1,
++        0,
++        0,
++        0,
++    ] = *h
++    else {
++        return Err(io::Error::other("invalid Sunshine envelope"));
++    };
++    let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
++    let w = u32::from(u16::from_le_bytes([w0, w1]));
++    let h = u32::from(u16::from_le_bytes([h0, h1]));
++    if len == 0 || len > max_frame_bytes() || !(2..=16384).contains(&w) || !(2..=16384).contains(&h)
++    {
++        return Err(io::Error::other("invalid Sunshine frame size"));
++    }
++    Ok((len, w, h, k == 1))
++}
++
++pub(super) fn build(
++    shared: &Arc<Shared>,
++    arrivals: &mpsc::Receiver<Join>,
++    config: &Config,
++    roster: &mut Roster,
++) -> Exit {
++    match stream(shared, arrivals, config, roster) {
++        Ok(exit) => exit,
++        Err(err) => {
++            lowlat_common::log_error!("Sunshine video worker: {err}");
++            Exit::Failed(status::ENCODE_FAILED)
++        }
++    }
++}
++
++fn stream(
++    shared: &Arc<Shared>,
++    arrivals: &mpsc::Receiver<Join>,
++    config: &Config,
++    roster: &mut Roster,
++) -> io::Result<Exit> {
++    let output_seq = shared.output_asked.load(Ordering::Acquire);
++    let output = config
++        .output
++        .clone()
++        .or_else(crate::display::Display::preferred)
++        .ok_or_else(|| io::Error::other("no active display"))?;
++    let connector = output.rsplit(':').next().unwrap_or_default();
++    let hz = crate::display::Display::shape_of_display(Some(&output)).map_or(0, |v| v.2);
++    let fps = settle_pace(shared, shared.asked_fps(), hz).clamp(1, 500);
++    let video_seq = shared.video_asked.load(Ordering::Acquire);
++    let live = *shared.video.lock().unwrap_or_else(|e| e.into_inner());
++    let rate = live.bitrate_mbps.clamp(0.1, 1000.0);
++    let kbps = format!("{:.0}", rate * 1000.0);
++    let (mut socket, other) = UnixStream::pair()?;
++    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
++    socket.set_write_timeout(Some(Duration::from_millis(200)))?;
++    let _worker = Worker(
++        Command::new(ENGINE)
++            .args(["--shared-engine", connector, &fps.to_string(), &kbps])
++            .env_clear()
++            .env("PATH", "/usr/bin:/bin")
++            .env("HOME", "/run/parsec-host")
++            .current_dir("/")
++            .stdin(Stdio::from(OwnedFd::from(other)))
++            .spawn()?,
++    );
++    lowlat_common::log_info!("Sunshine KMS/NVENC H264 {output} {fps} fps {kbps} kbps");
++    let Roster {
++        active,
++        guests,
++        controllers,
++        pending,
++        gate,
++    } = roster;
++    let started = lowlat_common::clock::Time::now();
++    *gate = Gate::default();
++    let mut first = true;
++    let mut last = Instant::now();
++    let mut refresh = false;
++    let mut data = Vec::new();
++    loop {
++        if shared.stopping.load(Ordering::Acquire) != 0 {
++            return Ok(Exit::Stopped);
++        }
++        if output_seq != shared.output_asked.load(Ordering::Acquire)
++            || video_seq != shared.video_asked.load(Ordering::Acquire)
++        {
++            return Ok(Exit::Rediscover("Sunshine settings changed"));
++        }
++        let moved = admit_and_retire(
++            shared,
++            arrivals,
++            config,
++            active,
++            guests,
++            controllers,
++            pending,
++        );
++        reconcile_sound(shared, active.len(), config);
++        if active.is_empty() {
++            return Ok(Exit::Rediscover("Sunshine idle"));
++        }
++        let now = || lowlat_common::clock::elapsed_ms(started);
++        if (refresh_asked(shared, active) || moved)
++            && !first
++            && gate.request_keyframe(now()) == Keyframe::Request
++        {
++            refresh = true;
++        }
++        if refresh {
++            socket.write_all(b"I")?;
++            refresh = false;
++        }
++        let mut raw = [0u8; 16];
++        socket.set_read_timeout(Some(Duration::from_millis(100)))?;
++        match socket.read(&mut raw) {
++            Ok(0) => return Err(io::Error::other("Sunshine stopped")),
++            Ok(n) => {
++                socket.set_read_timeout(Some(Duration::from_secs(2)))?;
++                socket.read_exact(&mut raw[n..])?;
++            }
++            Err(e)
++                if matches!(
++                    e.kind(),
++                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
++                ) && last.elapsed() < Duration::from_secs(8) =>
++            {
++                continue;
++            }
++            Err(e) => return Err(e),
++        }
++        let (len, width, height, key) = header(&raw)?;
++        data.resize(len, 0);
++        socket.read_exact(&mut data)?;
++        last = Instant::now();
++        if first {
++            if !key {
++                return Err(io::Error::other("missing initial IDR"));
++            }
++            shared.publish_picture(width, height);
++            shared.publish_captured(Some(&output));
++            if let Some(raise) = shared.raise.as_ref() {
++                raise.send(crate::admission::Event::CaptureChanged {
++                    width,
++                    height,
++                    output: output.clone(),
++                });
++            }
++            first = false;
++        }
++        for (guest, entry) in guests.iter_mut().zip(active.iter()) {
++            let seat = &shared.seats[entry.seat];
++            guest.set_outstanding(seat.window.load(Ordering::Relaxed));
++            if seat.missed.swap(0, Ordering::Relaxed) != 0 {
++                guest.mark_skipping();
++            }
++        }
++        let Some(mut writer) = shared.pool.acquire() else {
++            for guest in guests.iter_mut() {
++                guest.mark_skipping();
++            }
++            continue;
++        };
++        if !writer.fill(&data) {
++            return Err(io::Error::other("Sunshine frame does not fit"));
++        }
++        let mut picked = [0usize; MAX_SEATS];
++        let mut count = 0;
++        refresh = gate.admit(fragments_for(len), key, now(), guests, |index| {
++            picked[count] = index;
++            count += 1;
++        }) == Keyframe::Request;
++        deliver(shared, active, &picked, count, guests, writer, key);
++    }
++}
++
++#[test]
++fn sunshine_validates_frame_before_allocating() {
++    let mut raw = *b"LLV1\x07\0\0\0\x80\x07\x38\x04\x01\0\0\0";
++    assert_eq!(header(&raw).unwrap(), (7, 1920, 1080, true));
++    raw[12] = 2;
++    assert!(header(&raw).is_err());
++    raw[12] = 0;
++    raw[7] = 0xff;
++    assert!(header(&raw).is_err());
++}
+diff --git a/crates/net/src/linux/wake.rs b/crates/net/src/linux/wake.rs
+index 770f46a..640765a 100644
+--- a/crates/net/src/linux/wake.rs
++++ b/crates/net/src/linux/wake.rs
+@@ -101,3 +101,9 @@ impl WakeHandle {
+         Ok(())
+     }
+ }
++
++impl AsRawFd for Wake {
++    fn as_raw_fd(&self) -> RawFd {
++        self.fd.as_raw_fd()
++    }
++}

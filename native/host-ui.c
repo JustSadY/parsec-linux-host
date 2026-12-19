@@ -35,7 +35,7 @@ extern void *vendor_calloc(size_t, size_t);
 #pragma GCC visibility pop
 
 /* Shared only with our unprivileged launcher. No account/session data. */
-_Static_assert(sizeof(struct Bridge) == 6144, "bridge ABI");
+_Static_assert(sizeof(struct Bridge) == 621160, "bridge ABI");
 static struct Bridge *bridge;
 static int attempted, mismatched;
 
@@ -125,6 +125,8 @@ static void copy_gpu(char *target, const char *source) {
     target[i] = 0;
 }
 
+#include "sun-settings.h"
+
 void host_page(float width, void *context) {
     header(context, 0, "HOST SETTINGS");
     struct Bridge *b = connect_bridge();
@@ -134,17 +136,52 @@ void host_page(float width, void *context) {
             : "Host controller unavailable. Open this test with the project launcher.", 0);
         return;
     }
-    text("Changes save automatically. Restart hosting to apply capture settings.", 0);
-    gap(8);
+    if (!b->sunshine) {
+        text("Changes save automatically. Restart hosting to apply capture settings.", 0);
+        gap(8);
+    }
     /* The worker always terminates these buffers; enforce it for the UI too. */
     b->status[255] = b->name[127] = b->output[63] = 0;
-    text(b->status, 0);
+    if (b->sunshine && b->sun.group > 0) {
+        b->sun.message[255]=0;
+        if (b->sun.message[0]) text(b->sun.message,0);
+        else if (__atomic_load_n(&b->sun.revision,__ATOMIC_ACQUIRE) !=
+                 __atomic_load_n(&b->sun.saved,__ATOMIC_ACQUIRE)) text("Saving changes...",0);
+        else text("Changes save automatically.",0);
+    } else {
+        text(b->status, 0);
+    }
     if (!b->configured && button(0, "Connect Host account", b->busy)) request(b, 5);
     gap(20);
+    if (b->sunshine && sun_settings(width,b)) return;
     float padding = row(width, "Hosting Enabled", "Allow connections to this Linux computer.");
     if (button(0, b->running ? "Stop hosting" : "Start hosting", b->busy || !b->configured))
         request(b, b->running ? 3 : 2);
     finish(width, padding);
+
+    if (b->sunshine) {
+        padding = row(width, "Moonlight", "Check the device and address before entering its PIN.");
+        uint32_t generation = __atomic_load_n(&b->moon_generation, __ATOMIC_ACQUIRE);
+        if (generation != b->moon_edit) {
+            for (unsigned j=0;j<sizeof b->moon_pin;j++) b->moon_pin[j]=0;
+            b->moon_edit=generation;
+        }
+        b->moon_status[159]=0;
+        text(b->moon_status,0);
+        if (generation && !b->busy) {
+            input("##moonlight-pin","4-digit PIN",b->moon_pin,5,0,0,0);
+            int valid=1;
+            for (int j=0;j<4;j++) if (b->moon_pin[j]<'0' || b->moon_pin[j]>'9') valid=0;
+            int approve=button(0,"Pair device",!valid) && valid;
+            same_line(0,12);
+            int reject=button(0,"Reject",0);
+            if (approve || reject) {
+                b->moon_send=generation;
+                request(b,approve?14:15);
+            }
+        }
+        finish(width,padding);
+    }
 
     padding = row(width, "Host Name", "The name shown in your list of computers.");
     input("", "Computer name", b->name, sizeof(b->name), 0, 0, 0);
@@ -183,6 +220,11 @@ void host_page(float width, void *context) {
     }
     finish(width, padding);
 
+    if (b->sunshine) {
+        padding = row(width, "Video Engine", "Shared by Parsec and Moonlight.");
+        text("Sunshine  /  KMS  /  H.264 SDR",0);
+        finish(width,padding);
+    } else {
     padding = row(width, "Encoding GPU", "Separate AMD/Intel encoding needs no connected display. Cross-GPU encoding copies frames through RAM and can increase latency.");
     const char *encoding_gpus[9];
     int encoding_map[9], encoding_count=1, encoding_selected=0;
@@ -211,6 +253,7 @@ void host_page(float width, void *context) {
     combo("", &b->conversion, (const char *const *)conversions, 3, -1);
     finish(width, padding);
 
+    }
     padding = row(width, "Frame Rate", "Maximum capture rate in frames per second.");
     const char *volatile fps[] = {S("30 FPS"), S("60 FPS"), S("90 FPS"), S("120 FPS"), S("144 FPS"), S("240 FPS")};
     int rates[] = {30, 60, 90, 120, 144, 240}, selected = 1;
@@ -226,6 +269,7 @@ void host_page(float width, void *context) {
     if (combo("", &selected, (const char *const *)bitrates, 10, -1)) b->bitrate = values[selected];
     finish(width, padding);
 
+    if (!b->sunshine) {
     padding = row(width, "Codec", "The video compression format used by the Linux host.");
     const char *volatile codecs[] = {S("H.264"), S("H.265 / HEVC")};
     if (b->codec < 0 || b->codec > 1) b->codec = 0;
@@ -238,15 +282,18 @@ void host_page(float width, void *context) {
     combo("", &b->quality, (const char *const *)qualities, 3, -1);
     finish(width, padding);
 
+    }
     padding = row(width, "Start at Boot", "Automatically start the configured Linux host service.");
     const char *volatile booleans[] = {S("Disabled"), S("Enabled")};
     b->autostart = !!b->autostart;
     combo("", &b->autostart, (const char *const *)booleans, 2, -1);
     finish(width, padding);
+    if (!b->sunshine) {
     padding = row(width, "Constant FPS", "Capture continuously, even when the desktop is unchanged.");
     b->full_fps = !!b->full_fps;
     combo("", &b->full_fps, (const char *const *)booleans, 2, -1);
     finish(width, padding);
+    }
     padding = row(width, "Mute Speakers", "Mute local audio while a guest is listening.");
     b->mute_speakers = !!b->mute_speakers;
     combo("", &b->mute_speakers, (const char *const *)booleans, 2, -1);

@@ -1,0 +1,13 @@
+[Unit]
+Description=Parsec and Moonlight via Sunshine KMS and NVENC
+
+[Service]
+# Keep the original restricted runner, owner group and capture permissions.
+# Bind the patched lowlat executable only inside the service namespace.
+BindReadOnlyPaths=/usr/lib/parsec-sunshine/lowlatd:@ENGINE@
+# Only setpriv starts outside the capture worker's restricted home and
+# private /tmp. The desktop programs start after dropping all capabilities
+# and changing permanently to the registered desktop user's uid and gid.
+ExecStartPost=+/usr/bin/setpriv --reuid=@UID@ --regid=@GID@ --init-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all /usr/bin/python3 -I -S -B /usr/lib/parsec-sunshine/desktop.py
+KillMode=control-group
+KillSignal=SIGINT
